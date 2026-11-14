@@ -46,10 +46,11 @@ import time
 
 import numpy as np
 import pandas as pd
+import qp
 from astropy.io import fits
 from ceci.config import StageParameter as Param
 
-from rail.core.data import Hdf5Handle, PqHandle, TableLike
+from rail.core.data import Hdf5Handle, PqHandle, QPHandle, TableLike
 from rail.core.stage import RailStage
 from rail.creation.selector import Selector
 
@@ -1126,10 +1127,10 @@ def cosmos_web_position_match(
 ) -> np.ndarray:
     """COSMOSWeb ids nearest the given positions, or ``-1`` beyond ``radius_arcsec``.
 
-    This is the only place the stage matches on sky position rather than on an id, and it
-    exists only to reach objects that lie inside the COSMOSWeb mosaic but whose cross-match
-    reference id belongs to some other survey.  Deleting it and the ``"position"`` branch of
-    ``MergeFullPZStage.run`` retires positional matching entirely.
+    This matches on sky position rather than on an id, and exists to reach objects that lie
+    inside the COSMOSWeb mosaic but whose cross-match reference id belongs to some other
+    survey.  Deleting it and the ``"cosmos_web_position"`` branch of ``MergeFullPZStage.run``
+    retires COSMOSWeb positional matching entirely.
     """
     from astropy.coordinates import SkyCoord
 
@@ -1140,19 +1141,45 @@ def cosmos_web_position_match(
     return np.where(separation.arcsec < radius_arcsec, cosmos_web["id"][nearest], -1)
 
 
+def paus_cosmos_position_match(
+    ra: np.ndarray, dec: np.ndarray, path: str, radius_arcsec: float
+) -> np.ndarray:
+    """PAUS+COSMOS ``ref_id``\\ s nearest the given positions, or ``-1`` beyond
+    ``radius_arcsec``.
+
+    The PAUS+COSMOS photo-z PDFs (``paus_cosmos_pz``) carry no position of their own, so this
+    reads them from a separate PAUS+COSMOS photometry catalog and returns the same ``ref_id``
+    that indexes the PDF file.  Exists to reach objects that lie inside the PAUS footprint but
+    whose cross-match reference id belongs to some other survey -- the PAUS analogue of
+    ``cosmos_web_position_match``.
+    """
+    from astropy.coordinates import SkyCoord
+
+    paus = fits.open(path, memmap=True)[1].data
+    nearest, separation, _ = SkyCoord(ra, dec, unit="deg").match_to_catalog_sky(
+        SkyCoord(paus["ra"], paus["dec"], unit="deg")
+    )
+    return np.where(separation.arcsec < radius_arcsec, paus["ref_id"][nearest], -1)
+
+
 class MergeFullPZStage(RailStage):
     """Attach full p(z) to a cross-matched shear x reference-redshift catalog.
 
     Every row's ``orig_id`` is looked up in the catalog its ``ref_catalog`` names:
     PAUS+COSMOS where available, else COSMOSWeb (COSMOS2025).  Rows neither covers are then
     offered to each step of ``fallback`` in turn, each step claiming only rows still without
-    a p(z): ``"position"`` matches COSMOSWeb on the sky, and ``"cosmos2020"`` matches
-    COSMOS2020 ids.
+    a p(z): ``"paus_cosmos_position"`` matches PAUS+COSMOS on the sky, ``"cosmos_web_position"``
+    matches COSMOSWeb on the sky, and ``"cosmos2020"`` matches COSMOS2020 ids.
 
-    The two fallbacks reach substantially different objects -- the first those inside the
-    COSMOSWeb mosaic whose reference id is some other survey's, the second those in the wider
-    COSMOS field but outside the mosaic -- so the default runs both, in that order, which
-    gives rows both can supply the deeper COSMOSWeb p(z).  Pass ``[]`` to match on ids alone.
+    These exist for rows whose native ``ref_catalog`` is some other survey (typically
+    spectroscopic) entirely, so an id match can never reach them -- the defining case is a
+    row with a spectroscopic redshift that also sits inside a photo-z survey's footprint.
+    The default order (``paus_cosmos_position``, then ``cosmos_web_position``, then
+    ``cosmos2020``) is what gives such a row the priority PAUS+COSMOS > COSMOSWeb > COSMOS2020
+    once ``spec_z_types`` lets a spectroscopic redshift win over all of them (see below); pass
+    ``[]`` to match on native ids alone.  (Rows whose own ``ref_catalog`` already *is*
+    PAUS+COSMOS or COSMOSWeb are claimed immediately, before any fallback runs, and are not
+    reconsidered against each other here.)
 
     Rows that end up without a p(z) are dropped, so the output is *not* row-aligned with the
     input.  Only id, position and ``ref_catalog`` columns are read and no shape column is
@@ -1170,6 +1197,23 @@ class MergeFullPZStage(RailStage):
     layout.  A spectroscopic redshift is more informative than a photometric p(z), so it
     wins on the rows that have both.  The nested layout is left alone, since its whole
     advantage is that rows without a p(z) cost nothing.
+
+    Three more columns, present in every layout, keep both pieces of information on a row
+    that has a spec-z *and* an external p(z) even though only one of them can win ``pz``:
+    ``spec_z`` (``redshift_col`` where ``z_type_col`` is one of ``spec_z_types``, else NaN),
+    ``phot_z`` (the mode of whichever external catalog's p(z) matched, captured before any
+    spec-z delta can overwrite it, else NaN -- this is the mode of the merged p(z), not a
+    catalog-native best-fit value), and ``phot_z_source`` (which catalog supplied it, else
+    ``""``).  Unlike the delta itself, ``spec_z`` does not require ``redshift_col``/
+    ``z_type_col`` on a nested-mode input: if either is absent there, ``spec_z`` is simply
+    left all-NaN rather than erroring (unnested still requires them whenever
+    ``spec_z_types`` is set, as before).
+
+    Output ``qp_pz`` carries the same rows as ``output``, in the same order, as a
+    ``qp.Ensemble`` on ``zgrid`` -- the same values ``output`` gets, whether from an
+    external catalog or (unnested, with spec-z deltas enabled) a spectroscopic spike --
+    for callers that want the standard qp container instead of, or alongside, the
+    DataFrame columns.
     """
 
     name = "MergeFullPZStage"
@@ -1179,22 +1223,29 @@ class MergeFullPZStage(RailStage):
         cosmos_web_file=Param(str, required=True, msg="COSMOSWeb p(z) pickle file"),
         fallback=Param(
             list,
-            ["position", "cosmos2020"],
+            ["paus_cosmos_position", "cosmos_web_position", "cosmos2020"],
             msg="how to reach rows that PAUS and COSMOSWeb ids miss, in priority order; "
-            "any of 'position' and 'cosmos2020', or empty to match on ids alone",
+            "any of 'paus_cosmos_position', 'cosmos_web_position' and 'cosmos2020', or "
+            "empty to match on native ids alone",
         ),
         cosmos2020_file=Param(
             str, "", msg="COSMOS2020 LePhare p(z) image, required by fallback 'cosmos2020'"
         ),
         cosmos_web_photometry_file=Param(
-            str, "", msg="COSMOSWeb photometry file, required by fallback 'position'"
+            str, "", msg="COSMOSWeb photometry file, required by fallback 'cosmos_web_position'"
+        ),
+        paus_cosmos_photometry_file=Param(
+            str,
+            "",
+            msg="PAUS+COSMOS photometry file (ref_id/ra/dec), required by fallback "
+            "'paus_cosmos_position'",
         ),
         match_radius_arcsec=Param(
             float,
             1.00,
-            msg="match radius in arcsec for fallback 'position'; the match saturates "
-            "well below this, so the exact value is not critical (the upstream "
-            "cross-match used 0.75)",
+            msg="match radius in arcsec for the 'paus_cosmos_position' and "
+            "'cosmos_web_position' fallbacks; the match saturates well below this, so the "
+            "exact value is not critical (the upstream cross-match used 0.75)",
         ),
         id_col=Param(str, "orig_id", msg="column holding the id into the reference catalog"),
         redshift_col=Param(
@@ -1223,7 +1274,7 @@ class MergeFullPZStage(RailStage):
     )
 
     inputs = [("input", PqHandle)]
-    outputs = [("output", PqHandle)]
+    outputs = [("output", PqHandle), ("qp_pz", QPHandle)]
 
     @property
     def zgrid(self) -> np.ndarray:
@@ -1277,7 +1328,16 @@ class MergeFullPZStage(RailStage):
             rows = np.flatnonzero(source == "")
             if step == "cosmos2020":
                 source[rows[reference[rows] == COSMOS2020_REF]] = "cosmos2020"
-            elif step == "position":
+            elif step == "paus_cosmos_position":
+                matched = paus_cosmos_position_match(
+                    catalog["ra"].to_numpy()[rows],
+                    catalog["dec"].to_numpy()[rows],
+                    self.config.paus_cosmos_photometry_file,
+                    self.config.match_radius_arcsec,
+                )
+                identifier[rows[matched >= 0]] = matched[matched >= 0]
+                source[rows[matched >= 0]] = "paus_cosmos_position"
+            elif step == "cosmos_web_position":
                 matched = cosmos_web_position_match(
                     catalog["ra"].to_numpy()[rows],
                     catalog["dec"].to_numpy()[rows],
@@ -1288,7 +1348,8 @@ class MergeFullPZStage(RailStage):
                 source[rows[matched >= 0]] = "cosmos_web_position"
             else:
                 raise ValueError(
-                    f"unknown fallback step {step!r}; expected 'position' or 'cosmos2020'"
+                    f"unknown fallback step {step!r}; expected 'paus_cosmos_position', "
+                    "'cosmos_web_position' or 'cosmos2020'"
                 )
 
         # float32 holds a p(z) to far better than its real precision and compresses about
@@ -1297,7 +1358,7 @@ class MergeFullPZStage(RailStage):
         zgrid = self.zgrid
         pz = np.zeros((len(catalog), len(zgrid)), dtype="float32")
         for labels, read_pz, path in (
-            (["paus_cosmos"], paus_cosmos_pz, self.config.paus_cosmos_file),
+            (["paus_cosmos", "paus_cosmos_position"], paus_cosmos_pz, self.config.paus_cosmos_file),
             (["cosmos_web", "cosmos_web_position"], cosmos_web_pz, self.config.cosmos_web_file),
             (["cosmos2020"], cosmos2020_pz, self.config.cosmos2020_file),
         ):
@@ -1305,24 +1366,55 @@ class MergeFullPZStage(RailStage):
             if len(rows):
                 pz[rows] = rebin_pz(*read_pz(path, identifier[rows]), zgrid)
 
-        # A spectroscopic redshift carries more information than any photometric p(z), so it
-        # overwrites one where a row has both.  Redshifts past zmax pile up in the last bin.
-        if not self.config.nested and self.config.spec_z_types:
+        # phot_z / phot_z_source: the external catalog's p(z), captured before any spec-z
+        # delta can overwrite it, so a row keeps both pieces of information even where pz /
+        # pz_source end up showing only the spec-z.
+        has_photo = pz.sum(axis=1) > 0
+        phot_z = np.full(len(catalog), np.nan)
+        phot_z[has_photo] = zgrid[pz[has_photo].argmax(axis=1)]
+        phot_z_source = source.copy()
+
+        # spec_z: computed once here and reused by the delta-pz overwrite below.  Nested
+        # callers are never required to carry redshift_col/z_type_col (only unnested is, by
+        # the check above), so here they are merely optional: present and spec_z is filled
+        # in, absent and spec_z is left all-NaN.
+        spec_z = np.full(len(catalog), np.nan)
+        is_spec = np.zeros(len(catalog), dtype=bool)
+        has_redshift_cols = (
+            self.config.redshift_col in catalog.columns
+            and self.config.z_type_col in catalog.columns
+        )
+        if self.config.spec_z_types and has_redshift_cols:
             redshift = pd.to_numeric(
                 catalog[self.config.redshift_col], errors="coerce"
             ).to_numpy()
-            rows = np.flatnonzero(
+            is_spec = (
                 np.isin(catalog[self.config.z_type_col].to_numpy(), self.config.spec_z_types)
                 & np.isfinite(redshift)
             )
+            spec_z[is_spec] = redshift[is_spec]
+
+        # A spectroscopic redshift carries more information than any photometric p(z), so it
+        # overwrites one where a row has both.  Redshifts past zmax pile up in the last bin.
+        if not self.config.nested and self.config.spec_z_types:
+            rows = np.flatnonzero(is_spec)
             pz[rows] = delta_pz(redshift[rows], zgrid)
             source[rows] = "spec_z"
 
         keep = pz.sum(axis=1) > 0
         output = catalog[keep].reset_index(drop=True)
         output["pz_source"] = source[keep]
+        output["spec_z"] = spec_z[keep]
+        output["phot_z"] = phot_z[keep]
+        output["phot_z_source"] = phot_z_source[keep]
         if self.config.nested:
             output["pz"] = list(pz[keep])
         else:
             output = output.join(pd.DataFrame(pz[keep], columns=self.column_names()))
         self.add_data("output", output)
+
+        # qp.interp's yvals are a density, not the mass-per-bin pz already is: dividing by
+        # dz is what makes qp's own trapezoidal renormalization a no-op instead of silently
+        # rescaling every row by about 1/dz.
+        density = pz[keep] / self.config.dz
+        self.add_data("qp_pz", qp.Ensemble(qp.interp, data=dict(xvals=zgrid, yvals=density)))

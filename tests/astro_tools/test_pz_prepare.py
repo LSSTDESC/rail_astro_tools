@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
+import qp
 import yaml
 from astropy.io import fits
 
@@ -761,6 +762,10 @@ WEB_PEAKS = [0.30, 1.10, 8.00, 0.70]     # 8.00 is beyond zmax, to exercise the 
 C2020_IDS = [1, 2, 3]
 C2020_PEAKS = [0.40, 1.60, 0.60]
 WEB_POSITIONS = [(150.00, 2.00), (150.01, 2.00), (150.02, 2.00), (150.03, 2.00)]
+# ref_id 11 deliberately sits on WEB_POSITIONS[2] -- the 'position' row's own coordinates --
+# to test that 'paus_cosmos_position' wins over 'cosmos_web_position' there; the other two
+# are far from every other row's position.
+PAUS_POSITIONS = [(150.02, 2.00), (160.00, 5.00), (160.01, 5.00)]
 
 
 def _spike(grid, peak, total):
@@ -808,6 +813,22 @@ def external_pz_files(tmp_path):
         ]
     ).writeto(photometry_file)
 
+    # PAUS+COSMOS photometry: ref_id / ra / dec, for the positional fallback -- mirrors the
+    # real catalog's columns (ref_id, ra, dec rather than COSMOSWeb's id, ra, dec).
+    paus_photometry_file = tmp_path / "paus_cosmos_photometry.fits"
+    fits.HDUList(
+        [
+            fits.PrimaryHDU(),
+            fits.BinTableHDU.from_columns(
+                [
+                    fits.Column(name="ref_id", format="K", array=np.array(PAUS_IDS)),
+                    fits.Column(name="ra", format="D", array=np.array([p[0] for p in PAUS_POSITIONS])),
+                    fits.Column(name="dec", format="D", array=np.array([p[1] for p in PAUS_POSITIONS])),
+                ]
+            ),
+        ]
+    ).writeto(paus_photometry_file)
+
     # COSMOS2020: an image whose row 0 is the grid and column 0 the id == row index.
     c2020_grid = np.arange(0, 3.001, 0.01)
     image = np.zeros((max(C2020_IDS) + 1, len(c2020_grid) + 1), dtype="float32")
@@ -821,6 +842,7 @@ def external_pz_files(tmp_path):
 
     return dict(
         paus_cosmos_file=str(paus_file),
+        paus_cosmos_photometry_file=str(paus_photometry_file),
         cosmos_web_file=str(web_file),
         cosmos_web_photometry_file=str(photometry_file),
         cosmos2020_file=str(c2020_file),
@@ -859,6 +881,12 @@ def _peak_redshifts(stage, out):
     return stage.zgrid[pz.argmax(axis=1)]
 
 
+def test_merge_full_pz_declares_its_handles():
+    """The cross-matched catalog in; the merged catalog and its qp.Ensemble form out."""
+    assert [tag for tag, _ in MergeFullPZStage.inputs] == ["input"]
+    assert [tag for tag, _ in MergeFullPZStage.outputs] == ["output", "qp_pz"]
+
+
 def test_merge_full_pz_ids_only(external_pz_files, merge_catalog):
     """With no fallback, only rows whose reference catalog carries a usable id survive."""
     stage = MergeFullPZStage.make_stage(name="ids_only", fallback=[], **external_pz_files)
@@ -868,6 +896,21 @@ def test_merge_full_pz_ids_only(external_pz_files, merge_catalog):
     assert list(out["pz_source"]) == ["paus_cosmos", "cosmos_web"]
     # matched to the right objects: PAUS id 12 peaks at 0.50, COSMOSWeb id 1 at 1.10
     assert _peak_redshifts(stage, out) == pytest.approx([0.50, 1.10], abs=0.011)
+
+
+def test_merge_full_pz_qp_pz_matches_the_output_rows(external_pz_files, merge_catalog):
+    """qp_pz is a qp.Ensemble, row-aligned with output, holding the same p(z)."""
+    stage = MergeFullPZStage.make_stage(name="qp_pz", fallback=[], **external_pz_files)
+    out = stage(merge_catalog).data
+    ens = stage.get_data("qp_pz")
+
+    assert isinstance(ens, qp.Ensemble)
+    assert ens.npdf == len(out)
+    # qp.interp normalizes to a density (integral 1), while pz/the pz column is a mass
+    # (sum 1); multiplying back by dz undoes that to compare the two.
+    pz_from_ens = ens.pdf(stage.zgrid) * stage.config.dz
+    pz_from_out = np.stack(out["pz"].to_numpy())
+    np.testing.assert_allclose(pz_from_ens, pz_from_out, atol=1e-6)
 
 
 def test_merge_full_pz_normalization_and_dtype(external_pz_files, merge_catalog):
@@ -897,7 +940,7 @@ def test_merge_full_pz_cosmos2020_fallback(external_pz_files, merge_catalog):
 def test_merge_full_pz_position_fallback(external_pz_files, merge_catalog):
     """The positional fallback reaches a row whose reference id belongs to another survey."""
     stage = MergeFullPZStage.make_stage(
-        name="pos", fallback=["position"], **external_pz_files
+        name="pos", fallback=["cosmos_web_position"], **external_pz_files
     )
     out = stage(merge_catalog).data
 
@@ -912,9 +955,35 @@ def test_merge_full_pz_position_radius_excludes_distant_rows(external_pz_files, 
     far = merge_catalog.copy()
     far.loc[far.tag == "position", "dec"] = 2.0 + 2.0 / 3600.0   # 2 arcsec away
     stage = MergeFullPZStage.make_stage(
-        name="radius", fallback=["position"], match_radius_arcsec=0.75, **external_pz_files
+        name="radius", fallback=["cosmos_web_position"], match_radius_arcsec=0.75,
+        **external_pz_files
     )
     assert "position" not in set(stage(far).data["tag"])
+
+
+def test_paus_cosmos_position_fallback(external_pz_files, merge_catalog):
+    """The PAUS+COSMOS positional fallback reaches a row by sky position, like COSMOSWeb's."""
+    stage = MergeFullPZStage.make_stage(
+        name="paus_pos", fallback=["paus_cosmos_position"], **external_pz_files
+    )
+    out = stage(merge_catalog).data
+
+    assert list(out["tag"]) == ["paus", "web", "position"]
+    assert out.loc[out.tag == "position", "pz_source"].item() == "paus_cosmos_position"
+    # it sits on PAUS ref_id 11, which peaks at 0.20
+    assert _peak_redshifts(stage, out)[2] == pytest.approx(0.20, abs=0.011)
+
+
+def test_paus_cosmos_position_wins_over_cosmos_web_position(external_pz_files, merge_catalog):
+    """Default priority: a row both positional fallbacks can reach gets PAUS+COSMOS, not
+    COSMOSWeb -- the hierarchy spec > PAUS+COSMOS > COSMOSWeb > COSMOS2020."""
+    stage = MergeFullPZStage.make_stage(name="priority", **external_pz_files)  # default fallback
+    out = stage(merge_catalog).data
+
+    row = out[out.tag == "position"].iloc[0]
+    assert row["pz_source"] == "paus_cosmos_position"
+    assert stage.zgrid[np.stack(out["pz"].to_numpy())[out.tag == "position"][0].argmax()] \
+        == pytest.approx(0.20, abs=0.011)
 
 
 def test_merge_full_pz_chained_fallbacks(external_pz_files, merge_catalog):
@@ -931,10 +1000,10 @@ def test_merge_full_pz_chained_fallbacks(external_pz_files, merge_catalog):
     }
 
     forward = MergeFullPZStage.make_stage(
-        name="fwd", fallback=["position", "cosmos2020"], **external_pz_files
+        name="fwd", fallback=["cosmos_web_position", "cosmos2020"], **external_pz_files
     )(both).data
     reverse = MergeFullPZStage.make_stage(
-        name="rev", fallback=["cosmos2020", "position"], **external_pz_files
+        name="rev", fallback=["cosmos2020", "cosmos_web_position"], **external_pz_files
     )(both).data
 
     assert set(forward["tag"]) == set(reverse["tag"])
@@ -1092,13 +1161,56 @@ def test_spec_z_delta_beats_a_full_pz(external_pz_files, spec_z_catalog):
     assert stage.zgrid[row.argmax()] == pytest.approx(1.555, abs=0.011)
 
 
+def test_spec_z_and_phot_z_are_both_kept_even_though_pz_only_shows_one(
+    external_pz_files, spec_z_catalog
+):
+    """'position' has both a DESI spec-z and a PAUS+COSMOS p(z); spec_z/phot_z keep both."""
+    stage = MergeFullPZStage.make_stage(name="both", nested=False, **external_pz_files)
+    out = stage(spec_z_catalog).data
+    row = out[out.tag == "position"].iloc[0]
+
+    # pz/pz_source are unchanged: the spec-z delta still wins.
+    assert row["pz_source"] == "spec_z"
+    pz = row[stage.column_names()].to_numpy()
+    assert stage.zgrid[pz.argmax()] == pytest.approx(1.555, abs=0.011)
+
+    # but spec_z and phot_z/phot_z_source both still carry their own information.
+    assert row["spec_z"] == pytest.approx(1.555)
+    # it sits on both a PAUS and a COSMOSWeb position; PAUS wins by default priority.
+    assert row["phot_z_source"] == "paus_cosmos_position"
+    assert row["phot_z"] == pytest.approx(0.20, abs=0.011)
+
+
 def test_nested_layout_has_no_spec_z_deltas(external_pz_files, spec_z_catalog):
     """The nested layout is untouched: its advantage is that empty rows cost nothing."""
-    out = MergeFullPZStage.make_stage(name="nodelta", **external_pz_files)(spec_z_catalog).data
+    stage = MergeFullPZStage.make_stage(name="nodelta", **external_pz_files)
+    out = stage(spec_z_catalog).data
 
     assert set(out["tag"]) == {"paus", "web", "c2020", "position"}
     assert "spec_z" not in set(out["pz_source"])
-    assert out.loc[out.tag == "position", "pz_source"].item() == "cosmos_web_position"
+    assert out.loc[out.tag == "position", "pz_source"].item() == "paus_cosmos_position"
+
+    # unlike pz/pz_source, spec_z is populated even in nested mode -- new in this stage.
+    row = out[out.tag == "position"].iloc[0]
+    assert row["spec_z"] == pytest.approx(1.555)
+    assert row["phot_z_source"] == "paus_cosmos_position"
+    assert row["phot_z"] == pytest.approx(0.20, abs=0.011)
+
+
+def test_phot_z_and_spec_z_are_null_where_not_applicable(external_pz_files, spec_z_catalog):
+    """A row with only a photo-z has no spec_z; a row with only a spec-z has no phot_z."""
+    stage = MergeFullPZStage.make_stage(name="nulls", nested=False, **external_pz_files)
+    out = stage(spec_z_catalog).data
+
+    paus = out[out.tag == "paus"].iloc[0]
+    assert np.isnan(paus["spec_z"])
+    assert paus["phot_z_source"] == "paus_cosmos"
+    assert not np.isnan(paus["phot_z"])
+
+    nothing = out[out.tag == "nothing"].iloc[0]
+    assert nothing["phot_z_source"] == ""
+    assert np.isnan(nothing["phot_z"])
+    assert nothing["spec_z"] == pytest.approx(0.777)
 
 
 def test_spec_z_types_can_be_widened_or_disabled(external_pz_files, spec_z_catalog):
@@ -1115,6 +1227,20 @@ def test_spec_z_types_can_be_widened_or_disabled(external_pz_files, spec_z_catal
     assert set(off["tag"]) == {"paus", "web", "c2020", "position"}
 
 
+def test_spec_z_delta_also_fills_qp_pz(external_pz_files, spec_z_catalog):
+    """qp_pz is row-aligned with the unnested output, deltas included."""
+    stage = MergeFullPZStage.make_stage(name="delta_qp", nested=False, **external_pz_files)
+    out = stage(spec_z_catalog).data
+    ens = stage.get_data("qp_pz")
+
+    assert ens.npdf == len(out)
+    row = int(np.flatnonzero((out["tag"] == "nothing").to_numpy())[0])
+    pz = ens.pdf(stage.zgrid)[row]
+    # a spike, modulo float interpolation noise many orders of magnitude below the peak
+    assert (pz > 1e-6 * pz.max()).sum() == 1
+    assert stage.zgrid[pz.argmax()] == pytest.approx(0.777, abs=0.011)
+
+
 def test_unnested_layout_requires_the_redshift_columns(external_pz_files, spec_z_catalog):
     """Missing redshift columns are an error only when the deltas actually need them."""
     stage = MergeFullPZStage.make_stage(name="needs_z", nested=False, **external_pz_files)
@@ -1126,3 +1252,12 @@ def test_unnested_layout_requires_the_redshift_columns(external_pz_files, spec_z
         name="needs_z_off", nested=False, spec_z_types=[], **external_pz_files
     )
     assert len(off(spec_z_catalog.drop(columns=["z_type"])).data) == 4
+
+
+def test_nested_layout_tolerates_missing_redshift_columns(external_pz_files, spec_z_catalog):
+    """Unlike unnested, nested never requires redshift_col/z_type_col -- spec_z is just NaN."""
+    stage = MergeFullPZStage.make_stage(name="nested_no_z", **external_pz_files)
+    out = stage(spec_z_catalog.drop(columns=["z_type"])).data
+
+    assert set(out["tag"]) == {"paus", "web", "c2020", "position"}  # unchanged from today
+    assert out["spec_z"].isna().all()

@@ -48,7 +48,7 @@ class UnrecBlModel(Degrader):
         b=Param(str, "minor", msg="minor axis column name"),
         theta=Param(str, "orientationAngle", msg="orientation angle column name"),
         copy_cols=Param(list, [], msg="columns to copy to output"),
-        ref_band_mag_cut(float, None, "Required magntitude in ref band to keep objects")
+        ref_band_mag_cut=Param(float, 25.5, "Required magntitude in ref band to keep objects"),
     )
 
     outputs = [("output", PqHandle), ("compInd", PqHandle)]

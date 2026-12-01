@@ -311,6 +311,91 @@ def test_SpecSelection(data):
 
 
 
+@pytest.fixture
+def data_for_desi_deep():
+    """Data with Gaussian i-band magnitudes centered within the DESI DEEP range.
+
+    Using a Gaussian (not uniform) so that the flat-magnitude photometryCut
+    visibly reduces the total count relative to the input.
+    """
+    rng = np.random.default_rng(42)
+    n = 500
+    df = pd.DataFrame({
+        "redshift": np.linspace(0, 2, n),
+        "mag_u_lsst": rng.normal(23.0, 0.5, n),
+        "mag_g_lsst": rng.normal(23.0, 0.5, n),
+        "mag_r_lsst": rng.normal(23.0, 0.5, n),
+        "mag_i_lsst": rng.normal(23.25, 0.5, n),  # centred inside [22, 24.5]
+        "mag_z_lsst": rng.normal(23.0, 0.5, n),
+        "mag_y_lsst": rng.normal(23.0, 0.5, n),
+    })
+    return TableHandle("data_for_desi_deep", df, path="dummy_desi_deep.pd")
+
+
+def _apply_photometry_cut(stage_cls, data_handle, **kwargs):
+    """Helper: instantiate a stage and run only photometryCut on data.
+
+    Returns the boolean mask produced by photometryCut, without running
+    speczSuccess (so tests are independent of that method's completion).
+    """
+    degrader = stage_cls.make_stage(**kwargs)
+    degrader.rng = np.random.default_rng(42)
+    data = data_handle.data
+    degrader.mask = np.ones(len(data), dtype=bool)
+    degrader.photometryCut(data)
+    return degrader, degrader.mask
+
+
+def test_SpecSelection_DESI_DEEP(data_for_desi_deep):
+    """photometryCut selects a strict subset of the input rows."""
+    degrader, mask = _apply_photometry_cut(
+        SpecSelection_DESI_DEEP, data_for_desi_deep, downsample=False
+    )
+    n_selected = int(np.sum(mask))
+    assert 0 < n_selected < len(data_for_desi_deep.data)
+    degrader.__repr__()
+
+
+def test_SpecSelection_DESI_DEEP_flat_photometry(data_for_desi_deep):
+    """photometryCut should produce exactly equal object counts per magnitude bin."""
+    mag_min, mag_max, mag_nbins = 22.0, 24.5, 5
+    _, mask = _apply_photometry_cut(
+        SpecSelection_DESI_DEEP,
+        data_for_desi_deep,
+        mag_min=mag_min,
+        mag_max=mag_max,
+        mag_nbins=mag_nbins,
+        downsample=False,
+    )
+
+    i_mags = data_for_desi_deep.data["mag_i_lsst"].to_numpy()[mask]
+    bin_edges = np.linspace(mag_min, mag_max, mag_nbins + 1)
+    bin_assignments = np.clip(np.digitize(i_mags, bin_edges) - 1, 0, mag_nbins - 1)
+    counts = np.bincount(bin_assignments, minlength=mag_nbins)
+    assert np.all(counts == counts[0]), f"Bin counts not equal: {counts}"
+
+
+def test_SpecSelection_DESI_DEEP_outside_mag_range(data_for_desi_deep):
+    """photometryCut should select nothing when the mag range misses the data."""
+    _, mask = _apply_photometry_cut(
+        SpecSelection_DESI_DEEP,
+        data_for_desi_deep,
+        mag_min=10.0,
+        mag_max=12.0,
+        downsample=False,
+    )
+    assert int(np.sum(mask)) == 0
+
+
+def test_SpecSelection_DESI_DEEP_pipeline(data_for_desi_deep):
+    """Full pipeline (photometryCut + speczSuccess) runs and returns fewer rows."""
+    degrader = SpecSelection_DESI_DEEP.make_stage(downsample=False)
+    result = degrader(data_for_desi_deep).data
+    assert result.shape[0] < data_for_desi_deep.data.shape[0]
+    assert result.shape[1] == data_for_desi_deep.data.shape[1]
+    os.remove(degrader.get_output(degrader.get_aliased_tag("output"), final_name=True))
+
+
 def test_SpecSelection_low_n_tot(data_forspec):
     bands = ["u", "g", "r", "i", "z", "y"]
     band_dict = {band: f"mag_{band}_lsst" for band in bands}

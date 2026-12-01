@@ -828,3 +828,101 @@ class SpecSelection_HSC(SpecSelection):
         printMsg = "Applying the HSC selection."
 
         return printMsg
+
+
+
+class SpecSelection_DESI_DEEP(SpecSelection):
+    """The class of spectroscopic selections with DESI DEEP .
+
+    Implements a photometry cut that is flat in mag_i from
+    mag_min to mag_max by drawing an equal number of objects
+    for each of mag_nbins bins.
+
+    Then implements specz success following Figure 7 of
+    https://arxiv.org/pdf/2604.06143
+    This actually uses equations 7 and 8 from the paper. 
+    These are models fit to the same data as figure 7 but are 
+    smooth and took into account the heteroskedasticity in the
+    success rate errors.
+
+    Required bands in `data` (via config.colnames): i
+    """
+
+    name = "SpecSelection_DESI_DEEP"
+    entrypoint_function = "__call__"  # the user-facing science function for this class
+    interactive_function = "spec_selection_DESI_DEEP"
+    config_options = SpecSelection.config_options.copy()
+    config_options.update(
+        mag_min=Param(float, 22.0, msg="Minimum magnitude for selection"),
+        mag_max=Param(float, 24.5, msg="Minimum magnitude for selection"),
+        mag_nbins=Param(int, 10, msg="Number of magntidue bins"),
+        exp_time=Param(float, 6000, msg="Exposure time in seconds"),
+    )
+
+    def selection(self, data):
+        """DESI DEEP selection function."""
+        self.photometryCut(data)
+        self.speczSuccess(data)
+
+    def __repr__(self):
+        """Define how the model is represented and printed."""
+        # start message
+        printMsg = "Applying the DESI_DEEP selection."
+
+        return printMsg
+    
+    def photometryCut(self, data):
+        """Implements a photometry cut that is flat in mag_i from
+        mag_min to mag_max by drawing an equal number of objects per bin.
+        """
+        mag_min = self.config.mag_min
+        mag_max = self.config.mag_max
+        mag_nbins = self.config.mag_nbins
+
+        i_mag = np.array(data[self.config.colnames["i"]])
+
+        # Basic magnitude range cut
+        self.mask &= (i_mag >= mag_min) & (i_mag <= mag_max)
+
+        passing_indices = np.where(self.mask)[0]
+        if len(passing_indices) == 0:
+            return
+
+        # Assign each passing object to a magnitude bin
+        bin_edges = np.linspace(mag_min, mag_max, mag_nbins + 1)
+        bin_assignments = np.clip(
+            np.digitize(i_mag[passing_indices], bin_edges) - 1, 0, mag_nbins - 1
+        )
+
+        counts_per_bin = np.bincount(bin_assignments, minlength=mag_nbins)
+        n_per_bin = counts_per_bin.min()
+
+        if n_per_bin == 0:
+            self.mask[:] = 0
+            return
+
+        # Draw equal numbers from each bin to flatten the magnitude distribution
+        flat_mask = np.zeros(len(data), dtype=bool)
+        for b in range(mag_nbins):
+            in_bin = passing_indices[bin_assignments == b]
+            chosen = self.rng.choice(in_bin, size=n_per_bin, replace=False)
+            flat_mask[chosen] = True
+
+        self.mask = flat_mask
+
+    def speczSuccess(self, data):
+        """Implements specz success following Figure 7 of
+        https://arxiv.org/pdf/2604.06143.
+
+        This actually uses equations 7 and 8 from the paper. 
+        These are models fit to the same data as figure 7 but are 
+        smooth and took into account the heteroskedasticity in the
+        success rate errors.
+        """
+        i_mag = np.array(data[self.config.colnames["i"]])
+        i_mag_tilde = i_mag - 1.25 * np.log10(self.config.exp_time / 6000)
+        exponent = -1.2 * i_mag_tilde + 28.74
+        p_success = 1. / (1 + np.exp(-exponent))
+        draw = self.rng.uniform(size=len(i_mag))
+
+        self.mask &= draw < p_success

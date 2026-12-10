@@ -830,18 +830,20 @@ class SpecSelection_HSC(SpecSelection):
         return printMsg
 
 
-
 class SpecSelection_DESI_DEEP(SpecSelection):
     """The class of spectroscopic selections with DESI DEEP .
 
     Implements a photometry cut that is flat in mag_i from
     mag_min to mag_max by drawing an equal number of objects
-    for each of mag_nbins bins.
+    for each of mag_nbins bins.  You can also draw a linearly
+    increasing or decreasing rather than flat distribution
+    using the `linear` param.  `linear_power` then sets the
+    relative number at the faint vs bright end of the sample.
 
     Then implements specz success following Figure 7 of
     https://arxiv.org/pdf/2604.06143
-    This actually uses equations 7 and 8 from the paper. 
-    These are models fit to the same data as figure 7 but are 
+    This actually uses equations 7 and 8 from the paper.
+    These are models fit to the same data as figure 7 but are
     smooth and took into account the heteroskedasticity in the
     success rate errors.
 
@@ -857,6 +859,8 @@ class SpecSelection_DESI_DEEP(SpecSelection):
         mag_max=Param(float, 24.5, msg="Minimum magnitude for selection"),
         mag_nbins=Param(int, 10, msg="Number of magntidue bins"),
         exp_time=Param(float, 6000, msg="Exposure time in seconds"),
+        linear=Param(bool, False, msg="linearly increasing counts selection"),
+        linear_power=Param(float, 2.0, msg="factor for increase in counts"),
     )
 
     def selection(self, data):
@@ -870,7 +874,7 @@ class SpecSelection_DESI_DEEP(SpecSelection):
         printMsg = "Applying the DESI_DEEP selection."
 
         return printMsg
-    
+
     def photometryCut(self, data):
         """Implements a photometry cut that is flat in mag_i from
         mag_min to mag_max by drawing an equal number of objects per bin.
@@ -896,6 +900,13 @@ class SpecSelection_DESI_DEEP(SpecSelection):
 
         counts_per_bin = np.bincount(bin_assignments, minlength=mag_nbins)
         n_per_bin = counts_per_bin.min()
+        if self.config.linear:
+            if self.config.linear_power < 0.:
+                raise ValueError("linear_power cannot be negative, exiting")
+            else:
+                delta_bin = int(n_per_bin * (self.config.linear_power - 1) / mag_nbins)
+        else:
+            delta_bin = 0.0
 
         if n_per_bin == 0:
             self.mask[:] = 0
@@ -905,7 +916,8 @@ class SpecSelection_DESI_DEEP(SpecSelection):
         flat_mask = np.zeros(len(data), dtype=bool)
         for b in range(mag_nbins):
             in_bin = passing_indices[bin_assignments == b]
-            chosen = self.rng.choice(in_bin, size=n_per_bin, replace=False)
+            nbin = int(n_per_bin + b * delta_bin)
+            chosen = self.rng.choice(in_bin, size=nbin, replace=False)
             flat_mask[chosen] = True
 
         self.mask = flat_mask
@@ -914,8 +926,8 @@ class SpecSelection_DESI_DEEP(SpecSelection):
         """Implements specz success following Figure 7 of
         https://arxiv.org/pdf/2604.06143.
 
-        This actually uses equations 7 and 8 from the paper. 
-        These are models fit to the same data as figure 7 but are 
+        This actually uses equations 7 and 8 from the paper.
+        These are models fit to the same data as figure 7 but are
         smooth and took into account the heteroskedasticity in the
         success rate errors.
         """

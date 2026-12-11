@@ -479,7 +479,8 @@ def test_nproc_follows_omp_num_threads(monkeypatch, tiny_catalogs):
     path, _, _ = tiny_catalogs
     stage = TractCrossMatch.make_stage(name="xm_nproc", shear_catalog=path, nproc=0)
     monkeypatch.setenv("OMP_NUM_THREADS", "3")
-    assert stage._resolve_nproc(10) == min(3, len(os.sched_getaffinity(0)))
+    n_cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    assert stage._resolve_nproc(10) == min(3, n_cpus)
     # never more workers than there are tracts to work on
     assert stage._resolve_nproc(1) == 1
 

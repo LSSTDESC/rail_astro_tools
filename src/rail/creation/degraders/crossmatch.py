@@ -814,7 +814,7 @@ class TractCrossMatch(RailStage):
         print(f"  [{self.name}] {msg}", flush=True)
 
     def _resolve_nproc(self, n_tasks: int) -> int:
-        affinity = len(os.sched_getaffinity(0))
+        affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
         requested = self.config.nproc
         if requested <= 0:
             # ceci puts threads_per_process on the subprocess as OMP_NUM_THREADS, so it is

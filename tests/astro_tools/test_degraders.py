@@ -313,21 +313,21 @@ def test_SpecSelection(data):
 
 @pytest.fixture
 def data_for_desi_deep():
-    """Data with Gaussian i-band magnitudes centered within the DESI DEEP range.
+    """Data with uniform i-band magnitudes spanning the full DESI DEEP default range.
 
-    Using a Gaussian (not uniform) so that the flat-magnitude photometryCut
-    visibly reduces the total count relative to the input.
+    Uniform over [20.0, 25.3] so that every one of the 53 default magnitude bins
+    gets populated, ensuring photometryCut selects a non-empty subset.
     """
     rng = np.random.default_rng(42)
-    n = 500
+    n = 530  # ~10 objects per bin across 53 default bins
     df = pd.DataFrame({
         "redshift": np.linspace(0, 2, n),
-        "mag_u_lsst": rng.normal(23.0, 0.5, n),
-        "mag_g_lsst": rng.normal(23.0, 0.5, n),
-        "mag_r_lsst": rng.normal(23.0, 0.5, n),
-        "mag_i_lsst": rng.normal(23.25, 0.5, n),  # centred inside [22, 24.5]
-        "mag_z_lsst": rng.normal(23.0, 0.5, n),
-        "mag_y_lsst": rng.normal(23.0, 0.5, n),
+        "mag_u_lsst": rng.uniform(20.0, 25.3, n),
+        "mag_g_lsst": rng.uniform(20.0, 25.3, n),
+        "mag_r_lsst": rng.uniform(20.0, 25.3, n),
+        "mag_i_lsst": rng.uniform(20.0, 25.3, n),  # spans full default range [20.0, 25.3]
+        "mag_z_lsst": rng.uniform(20.0, 25.3, n),
+        "mag_y_lsst": rng.uniform(20.0, 25.3, n),
     })
     return TableHandle("data_for_desi_deep", df, path="dummy_desi_deep.pd")
 
@@ -373,6 +373,60 @@ def test_SpecSelection_DESI_DEEP_flat_photometry(data_for_desi_deep):
     bin_assignments = np.clip(np.digitize(i_mags, bin_edges) - 1, 0, mag_nbins - 1)
     counts = np.bincount(bin_assignments, minlength=mag_nbins)
     assert np.all(counts == counts[0]), f"Bin counts not equal: {counts}"
+
+
+def test_SpecSelection_DESI_DEEP_linear_photometry():
+    """linear=True should produce strictly increasing counts per magnitude bin.
+
+    Uses a custom dataset with geometrically denser later bins so that each bin
+    can supply the linearly increasing draw count without exhausting its objects.
+    """
+    rng = np.random.default_rng(42)
+    mag_min, mag_max, mag_nbins = 22.0, 24.5, 3
+    bin_width = (mag_max - mag_min) / mag_nbins
+    # Bin k gets 100*(k+1) objects so later bins always have enough to draw from.
+    n_per_input_bin = [100, 200, 300]
+    bin_mags = [
+        rng.uniform(mag_min + b * bin_width, mag_min + (b + 1) * bin_width, n)
+        for b, n in enumerate(n_per_input_bin)
+    ]
+    n = sum(n_per_input_bin)
+    df = pd.DataFrame({
+        "redshift": np.linspace(0, 2, n),
+        "mag_u_lsst": rng.uniform(mag_min, mag_max, n),
+        "mag_g_lsst": rng.uniform(mag_min, mag_max, n),
+        "mag_r_lsst": rng.uniform(mag_min, mag_max, n),
+        "mag_i_lsst": np.concatenate(bin_mags),
+        "mag_z_lsst": rng.uniform(mag_min, mag_max, n),
+        "mag_y_lsst": rng.uniform(mag_min, mag_max, n),
+    })
+    data_handle = TableHandle("desi_deep_linear", df, path="dummy_linear.pd")
+
+    _, mask = _apply_photometry_cut(
+        SpecSelection_DESI_DEEP,
+        data_handle,
+        mag_min=mag_min,
+        mag_max=mag_max,
+        mag_nbins=mag_nbins,
+        linear=True,
+        linear_power=2.0,
+        downsample=False,
+    )
+
+    i_mags = df["mag_i_lsst"].to_numpy()[mask]
+    bin_edges = np.linspace(mag_min, mag_max, mag_nbins + 1)
+    bin_assignments = np.clip(np.digitize(i_mags, bin_edges) - 1, 0, mag_nbins - 1)
+    counts = np.bincount(bin_assignments, minlength=mag_nbins)
+    assert np.all(np.diff(counts) > 0), f"Bin counts not strictly increasing: {counts}"
+
+
+def test_SpecSelection_DESI_DEEP_negative_linear_power_raises(data_for_desi_deep):
+    """linear=True with linear_power < 0 should raise ValueError."""
+    degrader = SpecSelection_DESI_DEEP.make_stage(linear=True, linear_power=-1.0, downsample=False)
+    degrader.rng = np.random.default_rng(42)
+    degrader.mask = np.ones(len(data_for_desi_deep.data), dtype=bool)
+    with pytest.raises(ValueError, match="linear_power cannot be negative"):
+        degrader.photometryCut(data_for_desi_deep.data)
 
 
 def test_SpecSelection_DESI_DEEP_outside_mag_range(data_for_desi_deep):

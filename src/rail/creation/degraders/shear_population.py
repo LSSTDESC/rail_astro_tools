@@ -264,7 +264,7 @@ class ShearPopulationSampler(RailStage):
         print(f"  [{self.name}] {msg}", flush=True)
 
     def _resolve_nproc(self, n_tasks: int) -> int:
-        affinity = len(os.sched_getaffinity(0))
+        affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
         requested = self.config.nproc
         if requested <= 0:  # pragma: no cover
             requested = int(os.environ.get("OMP_NUM_THREADS") or 0) or affinity

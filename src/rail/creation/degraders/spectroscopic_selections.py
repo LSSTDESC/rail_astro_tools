@@ -855,9 +855,9 @@ class SpecSelection_DESI_DEEP(SpecSelection):
     interactive_function = "spec_selection_DESI_DEEP"
     config_options = SpecSelection.config_options.copy()
     config_options.update(
-        mag_min=Param(float, 22.0, msg="Minimum magnitude for selection"),
-        mag_max=Param(float, 24.5, msg="Minimum magnitude for selection"),
-        mag_nbins=Param(int, 10, msg="Number of magntidue bins"),
+        mag_min=Param(float, 20.0, msg="Minimum magnitude for selection"),
+        mag_max=Param(float, 25.3, msg="Minimum magnitude for selection"),
+        mag_nbins=Param(int, 53, msg="Number of magntidue bins"),
         exp_time=Param(float, 6000, msg="Exposure time in seconds"),
         linear=Param(bool, False, msg="linearly increasing counts selection"),
         linear_power=Param(float, 2.0, msg="factor for increase in counts"),
